@@ -27,7 +27,7 @@ import { prepareGroundControl } from "./ground-control.ts";
  * Worker contract: the worker is started without a shell, with discrete arguments
  *   --method <id> --input <dir> --input-kind video|photos|satellite --goal <goal> --output <dir>
  *   --preset fast|balanced|high --iterations N --max-splats N --resolution N --sh-degree N
- *   --video-fps N --threads N [--ground-control <file>]
+ *   --video-fps N --threads N [--ground-control <file>] [--video-mode quick|groups]
  * and a minimal environment (PATH, HOME, LANG, CUDA_VISIBLE_DEVICES). It prints lines
  * "progress <0..1> <stage>" on stdout, writes exactly one of output/splats.ply or
  * output/splats.spz, and may write output/provenance.json ({ tool, version, poses, frames,

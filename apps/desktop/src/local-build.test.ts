@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { addonParts, buildFolderOf, cleanRequest, currentAddon, hasNvidia, readAddon, startBuild, verifySums, workerConfig } from "./local-build.ts";
+import { addonParts, buildFolderOf, cleanRequest, currentAddon, hasNvidia, parseWorkerLine, readAddon, startBuild, verifySums, workerConfig, type Progress } from "./local-build.ts";
 
 const dirs: string[] = [];
 const tmp = () => {
@@ -43,9 +43,13 @@ const out = arg("--output");
 console.log("progress 0.100 frames");
 if (!fs.readdirSync(arg("--input")).length) { console.error("The capture has no video."); process.exit(2); }
 if (a[0] === "--assess") { fs.writeFileSync(path.join(out, "report.json"), JSON.stringify({ verdict: "good", items: [] })); process.exit(0); }
+// A progress line written in two pieces, as a pipe may hand it over.
+process.stdout.write("progress 0.150 match");
+await new Promise((r) => setTimeout(r, 50));
+process.stdout.write("ing 120/800 eta=300\\nnotice frames-capped 1000 5400\\n");
 console.log("progress 0.500 train");
 fs.writeFileSync(path.join(out, "splats.ply"), "ply");
-fs.writeFileSync(path.join(out, "provenance.json"), JSON.stringify({ config: process.env.HOLO_WORKER_CONFIG ? "set" : "missing", secret: process.env.HOLO_TEST_SECRET ?? null }));
+fs.writeFileSync(path.join(out, "provenance.json"), JSON.stringify({ config: process.env.HOLO_WORKER_CONFIG ? "set" : "missing", secret: process.env.HOLO_TEST_SECRET ?? null, videoMode: arg("--video-mode") }));
 console.log("progress 1.000 done");
 `;
 
@@ -114,6 +118,27 @@ describe("a build request", () => {
     expect(r.threads).toBeLessThanOrEqual(os.availableParallelism());
     expect(cleanRequest({ name: "   " }, []).name).toBe("Splat");
   });
+  it("takes a video quickly unless the whole video in groups is asked for", () => {
+    expect(cleanRequest({}, []).videoMode).toBe("quick");
+    expect(cleanRequest({ videoMode: "groups" }, []).videoMode).toBe("groups");
+    expect(cleanRequest({ videoMode: "everything" as never }, []).videoMode).toBe("quick");
+  });
+});
+
+describe("the worker's lines", () => {
+  it("give the step, how far it is and the time left", () => {
+    expect(parseWorkerLine("progress 0.050 features")).toEqual({ fraction: 0.05, stage: "features" });
+    expect(parseWorkerLine("progress 0.230 poses 412/1000")).toEqual({ fraction: 0.23, stage: "poses", done: 412, total: 1000 });
+    expect(parseWorkerLine("progress 0.150 matching 120/800 eta=4210")).toEqual({ fraction: 0.15, stage: "matching", done: 120, total: 800, eta: 4210 });
+  });
+  it("give notices with their detail and numbers", () => {
+    expect(parseWorkerLine("notice sfm-cpu gpu-failed")?.notice).toEqual({ key: "sfm-cpu", detail: "gpu-failed", values: [] });
+    expect(parseWorkerLine("notice frames-capped 1000 23456")?.notice).toEqual({ key: "frames-capped", detail: "", values: [1000, 23456] });
+  });
+  it("leave everything else alone", () => {
+    expect(parseWorkerLine("2026-11-30T08:00:00Z step colmap mapper: start")).toBeNull();
+    expect(parseWorkerLine("Training progress: 50%")).toBeNull();
+  });
 });
 
 describe("a build", () => {
@@ -125,17 +150,19 @@ describe("a build", () => {
     fs.writeFileSync(video, "video");
     const work = tmp();
     const outRoot = path.join(tmp(), "HOLO builds");
-    const seen: string[] = [];
+    const seen: Progress[] = [];
     process.env.HOLO_TEST_SECRET = "do not pass";
     try {
-      const r = await startBuild({ dir, version: "1.3.0" }, request([video]), work, outRoot, (p) => seen.push(p.stage)).done;
+      const r = await startBuild({ dir, version: "1.3.0" }, request([video]), work, outRoot, (p) => seen.push(p)).done;
       expect(r.ok).toBe(true);
-      expect(seen).toEqual(["frames", "train", "done"]);
+      expect(seen.filter((p) => !p.notice).map((p) => p.stage)).toEqual(["frames", "matching", "train", "done"]);
+      expect(seen[1]).toEqual({ fraction: 0.15, stage: "matching", done: 120, total: 800, eta: 300 });
+      expect(seen[2]!.notice).toEqual({ key: "frames-capped", detail: "", values: [1000, 5400] });
       expect(fs.readFileSync(r.file!, "utf8")).toBe("ply");
       expect(path.dirname(r.file!)).toBe(r.folder);
       expect(r.folder!.startsWith(outRoot)).toBe(true);
       // Only what the tools need reaches the worker.
-      expect(JSON.parse(fs.readFileSync(path.join(r.folder!, "provenance.json"), "utf8"))).toEqual({ config: "set", secret: null });
+      expect(JSON.parse(fs.readFileSync(path.join(r.folder!, "provenance.json"), "utf8"))).toEqual({ config: "set", secret: null, videoMode: "quick" });
     } finally {
       delete process.env.HOLO_TEST_SECRET;
     }

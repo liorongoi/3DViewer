@@ -170,6 +170,8 @@ export interface BuildRequest {
   resolution: number;
   shDegree: number;
   videoFps: number;
+  /** A video: "quick" (at most 1,000 frames, one model) or "groups" (more frames, found in groups and joined; slower). */
+  videoMode: "quick" | "groups";
   threads: number;
 }
 
@@ -187,6 +189,7 @@ export function cleanRequest(r: Partial<BuildRequest>, files: string[]): BuildRe
     resolution: clamp(r.resolution, 320, 4096, 1600),
     shDegree: clamp(r.shDegree, 0, 3, 3),
     videoFps: clamp(r.videoFps, 1, 10, 3),
+    videoMode: r.videoMode === "groups" ? "groups" : "quick",
     threads: clamp(r.threads, 1, os.availableParallelism(), Math.max(1, os.availableParallelism() - 1)),
   };
 }
@@ -203,7 +206,32 @@ async function place(file: string, dir: string, n: number): Promise<void> {
 
 export interface Progress {
   fraction: number;
+  /** The step running now (look, frames, features, matching, poses, masks, train, done). */
   stage: string;
+  /** How far that step is, when the tool says: `done` of `total` (frames, pictures, …). */
+  done?: number;
+  total?: number;
+  /** Seconds left in that step, from its pace so far. */
+  eta?: number;
+  /** Something the user should know while the build goes on, such as "sfm-cpu gpu-failed". */
+  notice?: { key: string; detail: string; values: number[] };
+}
+
+/** A worker line that HOLO shows: "progress <fraction> <stage>[ <done>/<total>[ eta=<s>]]" or "notice <key> [<detail>|<numbers>…]". */
+export function parseWorkerLine(line: string): Progress | null {
+  const m = /^progress ([0-9.]+) (\S+)(?: (\d+)\/(\d+))?(?: eta=(\d+))?/.exec(line);
+  if (m) {
+    const p: Progress = { fraction: Math.min(1, Number(m[1])), stage: m[2]! };
+    if (m[3] && m[4]) Object.assign(p, { done: Number(m[3]), total: Number(m[4]) });
+    if (m[5]) p.eta = Number(m[5]);
+    return p;
+  }
+  const n = /^notice ([a-z-]+)((?: \S+)*)\s*$/.exec(line);
+  if (n) {
+    const rest = n[2]!.trim().split(" ").filter(Boolean).slice(0, 4);
+    return { fraction: 0, stage: "", notice: { key: n[1]!, detail: rest.find((v) => !/^\d+$/.test(v)) ?? "", values: rest.filter((v) => /^\d+$/.test(v)).map(Number) } };
+  }
+  return null;
 }
 
 export interface BuildResult {
@@ -248,7 +276,7 @@ export function startBuild(addon: Addon, req: BuildRequest, workRoot: string, ou
       const p = addonParts(addon.dir);
       const args = req.checkOnly
         ? ["--assess", "--input", input, "--input-kind", req.inputKind, "--output", out, "--threads", String(req.threads)]
-        : ["--method", "brush", "--input", input, "--input-kind", req.inputKind, "--goal", "scene", "--output", out, "--iterations", String(req.iterations), "--max-splats", String(req.maxSplats), "--resolution", String(req.resolution), "--sh-degree", String(req.shDegree), "--video-fps", String(req.videoFps), "--threads", String(req.threads)];
+        : ["--method", "brush", "--input", input, "--input-kind", req.inputKind, "--goal", "scene", "--output", out, "--iterations", String(req.iterations), "--max-splats", String(req.maxSplats), "--resolution", String(req.resolution), "--sh-degree", String(req.shDegree), "--video-fps", String(req.videoFps), "--video-mode", req.videoMode, "--threads", String(req.threads)];
       // Only what the tools need: Windows' own folders (the graphics driver's Vulkan loader is there).
       const env: Record<string, string> = { HOLO_WORKER_CONFIG: cfgFile, TEMP: job, TMP: job, PYTHONNOUSERSITE: "1", PYTHONIOENCODING: "utf-8" };
       for (const k of ["SystemRoot", "SystemDrive", "WINDIR", "PATH", "Path", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"]) if (process.env[k]) env[k] = process.env[k]!;
@@ -256,16 +284,21 @@ export function startBuild(addon: Addon, req: BuildRequest, workRoot: string, ou
       const code = await new Promise<number | null>((resolve, reject) => {
         if (stopped) return resolve(null);
         child = spawn(p.node, [p.worker, ...args], { cwd: job, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-        const onData = (chunk: Buffer) => {
-          const s = chunk.toString("utf8");
-          tail = (tail + s).slice(-8000);
-          for (const line of s.split(/\r?\n/)) {
-            const m = /^progress ([0-9.]+) (\S+)/.exec(line);
-            if (m) onProgress({ fraction: Math.min(1, Number(m[1])), stage: m[2]! });
+        // Progress and notices come on stdout, whole lines only (a chunk can end mid-line); they
+        // are shown, not kept in the log, so the log's tail still holds what went wrong.
+        let partial = "";
+        child.stdout!.on("data", (chunk: Buffer) => {
+          const lines = (partial + chunk.toString("utf8")).split(/\r?\n/);
+          partial = lines.pop()!.slice(-4000);
+          for (const line of lines) {
+            const p = parseWorkerLine(line);
+            if (p) onProgress(p);
+            else tail = (tail + line + "\n").slice(-8000);
           }
-        };
-        child.stdout!.on("data", onData);
-        child.stderr!.on("data", onData);
+        });
+        child.stderr!.on("data", (chunk: Buffer) => {
+          tail = (tail + chunk.toString("utf8")).slice(-8000);
+        });
         child.on("error", reject);
         child.on("close", resolve);
       });
@@ -274,7 +307,7 @@ export function startBuild(addon: Addon, req: BuildRequest, workRoot: string, ou
       if (code !== 0) {
         // Brush found no graphics card it can use: Vulkan comes with the graphics driver.
         if (/No possible adapter available/.test(tail)) return { ok: false, reason: "HOLO could not use the graphics card (no Vulkan driver found). Update the NVIDIA driver, restart the PC, and try again." };
-        const last = tail.trim().split(/\r?\n/).filter((l) => !/^progress /.test(l)).slice(-1)[0] ?? "";
+        const last = tail.trim().split(/\r?\n/).filter((l) => !/^(progress|notice) /.test(l)).slice(-1)[0] ?? "";
         return { ok: false, reason: last.replace(/^\S+Z /, "").slice(0, 400) || `The build stopped (exit ${code}).` };
       }
       if (req.checkOnly) {

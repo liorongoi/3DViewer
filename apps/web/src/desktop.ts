@@ -52,8 +52,20 @@ interface DesktopApi {
   /** From 1.3.2: the models opened from this computer, kept between starts. */
   loadLibrary?: () => Promise<{ models: unknown[]; files: Record<string, string[]>; missing: string[] }>;
   saveLibrary?: (models: unknown[], files: Record<string, string[]>) => Promise<boolean>;
-  onBuildProgress?: (cb: (p: { fraction: number; stage: string }) => void) => () => void;
+  onBuildProgress?: (cb: (p: BuildProgress) => void) => () => void;
   platform: string;
+}
+
+/** What a running build says: the step running now, how far it is, the time left in it, or a notice. */
+export interface BuildProgress {
+  fraction: number;
+  stage: string;
+  done?: number;
+  total?: number;
+  /** Seconds left in this step. */
+  eta?: number;
+  /** "frames-capped" (values: kept, found) or "sfm-cpu" (detail: no-colmap, no-gpu or gpu-failed). */
+  notice?: { key: string; detail: string; values: number[] };
 }
 
 export interface LocalBuildRequest {
@@ -65,6 +77,8 @@ export interface LocalBuildRequest {
   resolution: number;
   shDegree: number;
   videoFps: number;
+  /** A video: at most 1,000 frames in one model, or more frames found in groups and joined. */
+  videoMode?: "quick" | "groups";
   threads: number;
 }
 
