@@ -170,6 +170,8 @@ export interface BuildRequest {
   resolution: number;
   shDegree: number;
   videoFps: number;
+  /** A video: "quick" (at most 1,000 frames, one model) or "groups" (more frames, found in groups and joined; slower). */
+  videoMode: "quick" | "groups";
   threads: number;
 }
 
@@ -187,6 +189,7 @@ export function cleanRequest(r: Partial<BuildRequest>, files: string[]): BuildRe
     resolution: clamp(r.resolution, 320, 4096, 1600),
     shDegree: clamp(r.shDegree, 0, 3, 3),
     videoFps: clamp(r.videoFps, 1, 10, 3),
+    videoMode: r.videoMode === "groups" ? "groups" : "quick",
     threads: clamp(r.threads, 1, os.availableParallelism(), Math.max(1, os.availableParallelism() - 1)),
   };
 }
@@ -273,7 +276,7 @@ export function startBuild(addon: Addon, req: BuildRequest, workRoot: string, ou
       const p = addonParts(addon.dir);
       const args = req.checkOnly
         ? ["--assess", "--input", input, "--input-kind", req.inputKind, "--output", out, "--threads", String(req.threads)]
-        : ["--method", "brush", "--input", input, "--input-kind", req.inputKind, "--goal", "scene", "--output", out, "--iterations", String(req.iterations), "--max-splats", String(req.maxSplats), "--resolution", String(req.resolution), "--sh-degree", String(req.shDegree), "--video-fps", String(req.videoFps), "--threads", String(req.threads)];
+        : ["--method", "brush", "--input", input, "--input-kind", req.inputKind, "--goal", "scene", "--output", out, "--iterations", String(req.iterations), "--max-splats", String(req.maxSplats), "--resolution", String(req.resolution), "--sh-degree", String(req.shDegree), "--video-fps", String(req.videoFps), "--video-mode", req.videoMode, "--threads", String(req.threads)];
       // Only what the tools need: Windows' own folders (the graphics driver's Vulkan loader is there).
       const env: Record<string, string> = { HOLO_WORKER_CONFIG: cfgFile, TEMP: job, TMP: job, PYTHONNOUSERSITE: "1", PYTHONIOENCODING: "utf-8" };
       for (const k of ["SystemRoot", "SystemDrive", "WINDIR", "PATH", "Path", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"]) if (process.env[k]) env[k] = process.env[k]!;

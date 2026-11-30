@@ -864,6 +864,40 @@ if (a[0] === "feature_extractor") { console.error("I1130 feature_extraction.cc:2
     }
   });
 
+  it.skipIf(process.platform === "win32")("finds the camera positions of a whole video in groups, from the card's matches", async () => {
+    const dir = await setUp();
+    try {
+      const colmap = fakeColmap(dir, { names: "new", gpuFails: false });
+      // A stand-in for sfm_pycolmap.py's Python: records its arguments and leaves the model and dataset.
+      const python = path.join(dir, "python");
+      writeFileSync(
+        python,
+        `#!${process.execPath}
+const fs = require("node:fs"), p = require("node:path");
+const a = process.argv.slice(2), get = (k) => a[a.indexOf(k) + 1];
+fs.writeFileSync(${JSON.stringify(path.join(dir, "python.txt"))}, JSON.stringify(a));
+const b = Buffer.alloc(8 + 64 + 6 + 8); b.writeBigUInt64LE(1n, 0); b.writeUInt32LE(1, 8); b.writeDoubleLE(1, 12); b.writeUInt32LE(1, 68); b.write("a.jpg", 72);
+for (const d of [p.join(get("--work"), "sparse", "0"), p.join(get("--work"), "data", "sparse")]) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(p.join(d, "images.bin"), b); }
+console.log("progress 0.26 joining");
+`,
+      );
+      chmodSync(python, 0o755);
+      const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+      try {
+        await sfm({ ...DEFAULTS, sfm: "colmap", colmap, python, sfmGpu: true }, path.join(dir, "images"), path.join(dir, "work"), { threads: 2, videoMode: "groups" }, true);
+        expect(log.mock.calls.map((c) => String(c[0]))).toContain("progress 0.26 joining");
+      } finally {
+        log.mockRestore();
+      }
+      // Features and matching on the card with COLMAP; the groups in Python, which also undistorts.
+      expect((await calls(dir)).map((x) => x[0])).toEqual(["feature_extractor", "sequential_matcher"]);
+      const py = JSON.parse(await readFile(path.join(dir, "python.txt"), "utf8")) as string[];
+      expect(py).toEqual(expect.arrayContaining(["--from-db", "--group-size", "500"]));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === "win32")("solves again on the processor when bundle adjustment on the card fails", async () => {
     const dir = await setUp();
     try {

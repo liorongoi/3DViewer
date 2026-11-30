@@ -43,6 +43,14 @@ export const DEFAULTS = {
    * take about an hour. Splats are not better for more than this from one walk or flight.
    */
   maxVideoFrames: 1000,
+  /**
+   * "--video-mode groups": more of a long video (up to this many frames), its camera positions
+   * found a group of `groupSize` frames at a time, each added to the model so far with what is
+   * already solved held fixed (sfm_pycolmap.py --group-size). Slower, for a long walk or flight
+   * over a large area, where 1,000 frames would be too far apart.
+   */
+  maxVideoFramesGroups: 5000,
+  groupSize: 500,
   /** "colmap" (the colmap program), "glomap" (colmap for features, glomap for the global mapper), or "pycolmap" (python with pycolmap). */
   sfm: "colmap",
   colmap: "colmap",
@@ -926,7 +934,7 @@ async function framesOf(cfg, video, dir, o, hw) {
   const { blur, times } = parseFrameScores(existsSync(scores) ? readFileSync(scores, "utf8") : "");
   const fps = times.length > 1 ? (times.length - 1) / (times[times.length - 1] - times[0] || 1) : 30;
   const picked = selectFrames(triggers, count, blur, { maxGap: Math.max(1, Math.round(fps / Math.max(0.5, o.videoFps))) });
-  const keep = thinFrames(picked, cfg.maxVideoFrames ?? DEFAULTS.maxVideoFrames);
+  const keep = thinFrames(picked, o.videoMode === "groups" ? (cfg.maxVideoFramesGroups ?? DEFAULTS.maxVideoFramesGroups) : (cfg.maxVideoFrames ?? DEFAULTS.maxVideoFrames));
   if (keep.length < picked.length) {
     say(`frames: the video gave ${picked.length} frames by movement; keeping ${keep.length}, spread evenly`);
     notice("frames-capped", keep.length, picked.length);
@@ -1137,15 +1145,19 @@ export async function sfm(cfg, images, work, o, video) {
   // How far each step is, from COLMAP's own log lines; the stage named is the one running.
   const RANGE = { features: [0.05, 0.12], matching: [0.12, 0.2], poses: [0.2, 0.28] };
   const follow = (line) => {
+    if (/^progress /.test(line)) return console.log(line);
     const p = colmapProgress(line, count);
     if (p) within(...RANGE[p.stage], p.stage)(p.done, p.total);
   };
+  const groups = video && o.videoMode === "groups";
+  const groupArgs = groups ? ["--group-size", String(cfg.groupSize ?? DEFAULTS.groupSize)] : [];
+  if (groups) say(`sfm: ${count} frames, camera positions in groups of ${cfg.groupSize ?? DEFAULTS.groupSize}`);
   if (cfg.sfm === "pycolmap") {
     // pycolmap has no CUDA in the add-on: features and matching run on the processor.
     notice("sfm-cpu", "no-colmap");
-    await run([cfg.python, path.join(HERE, "sfm_pycolmap.py"), "--images", images, "--work", work, "--matcher", video ? "sequential" : count <= cfg.exhaustiveUpTo ? "exhaustive" : "vocabtree", "--vocab-tree", cfg.vocabTree || "", "--threads", String(o.threads)], {
+    await run([cfg.python, path.join(HERE, "sfm_pycolmap.py"), "--images", images, "--work", work, "--matcher", video ? "sequential" : count <= cfg.exhaustiveUpTo ? "exhaustive" : "vocabtree", "--vocab-tree", cfg.vocabTree || "", "--threads", String(o.threads), ...groupArgs], {
       inputErrors: true,
-      onLine: (l) => (/^progress /.test(l) ? console.log(l) : follow(l)),
+      onLine: follow,
     });
   } else {
     const flags = colmapFlags(cfg);
@@ -1177,7 +1189,11 @@ export async function sfm(cfg, images, work, o, video) {
     } else notice("sfm-cpu", "no-gpu");
     if (!gpu) await match(false);
     progress(0.2, "poses");
-    if (cfg.sfm === "glomap") await run([cfg.glomap, "mapper", "--database_path", db, "--image_path", images, "--output_path", sparse]);
+    if (groups) {
+      // The groups are solved with pycolmap from the features and matches the card found; it
+      // writes the undistorted dataset too.
+      await run([cfg.python, path.join(HERE, "sfm_pycolmap.py"), "--images", images, "--work", work, "--from-db", "--threads", String(o.threads), ...groupArgs], { inputErrors: true, onLine: follow });
+    } else if (cfg.sfm === "glomap") await run([cfg.glomap, "mapper", "--database_path", db, "--image_path", images, "--output_path", sparse]);
     else {
       const mapper = (baGpu) => run([cfg.colmap, "mapper", "--database_path", db, "--image_path", images, "--output_path", sparse, "--Mapper.num_threads", String(o.threads), ...(baGpu ? ["--Mapper.ba_use_gpu", "1"] : [])], { onLine: follow });
       // Bundle adjustment on the card where COLMAP's Ceres has CUDA (COLMAP itself falls back to
@@ -1199,7 +1215,7 @@ export async function sfm(cfg, images, work, o, video) {
     if (!models.length) throw new InputError("No camera poses could be found: the pictures do not overlap enough, or are too blurred or too plain.");
     // The largest model is the one to keep.
     const best = models.map((d) => ({ d, n: readImages(readFileSync(path.join(sparse, d, "images.bin"))).length })).sort((a, b) => b.n - a.n)[0].d;
-    await run([cfg.colmap, "image_undistorter", "--image_path", images, "--input_path", path.join(sparse, best), "--output_path", undist, "--output_type", "COLMAP"]);
+    if (!groups) await run([cfg.colmap, "image_undistorter", "--image_path", images, "--input_path", path.join(sparse, best), "--output_path", undist, "--output_type", "COLMAP"]);
   }
   const model = path.join(undist, "sparse");
   // Trainers read data/sparse/0; image_undistorter writes data/sparse.
@@ -1260,6 +1276,8 @@ function parseArgs(argv) {
   for (const k of ["method", "input", "inputKind", "goal", "output", "iterations", "maxSplats", "resolution", "shDegree", "videoFps", "threads"]) if (o[k] === undefined) throw new Error(`Missing --${k}`);
   for (const k of ["iterations", "maxSplats", "resolution", "shDegree", "threads"]) o[k] = Number.parseInt(o[k], 10);
   o.videoFps = Number(o.videoFps);
+  // "quick" (at most maxVideoFrames frames, one model) or "groups" (more frames, solved in groups).
+  o.videoMode = o.videoMode === "groups" ? "groups" : "quick";
   return o;
 }
 

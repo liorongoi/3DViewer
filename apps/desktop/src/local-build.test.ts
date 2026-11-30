@@ -49,7 +49,7 @@ await new Promise((r) => setTimeout(r, 50));
 process.stdout.write("ing 120/800 eta=300\\nnotice frames-capped 1000 5400\\n");
 console.log("progress 0.500 train");
 fs.writeFileSync(path.join(out, "splats.ply"), "ply");
-fs.writeFileSync(path.join(out, "provenance.json"), JSON.stringify({ config: process.env.HOLO_WORKER_CONFIG ? "set" : "missing", secret: process.env.HOLO_TEST_SECRET ?? null }));
+fs.writeFileSync(path.join(out, "provenance.json"), JSON.stringify({ config: process.env.HOLO_WORKER_CONFIG ? "set" : "missing", secret: process.env.HOLO_TEST_SECRET ?? null, videoMode: arg("--video-mode") }));
 console.log("progress 1.000 done");
 `;
 
@@ -118,6 +118,11 @@ describe("a build request", () => {
     expect(r.threads).toBeLessThanOrEqual(os.availableParallelism());
     expect(cleanRequest({ name: "   " }, []).name).toBe("Splat");
   });
+  it("takes a video quickly unless the whole video in groups is asked for", () => {
+    expect(cleanRequest({}, []).videoMode).toBe("quick");
+    expect(cleanRequest({ videoMode: "groups" }, []).videoMode).toBe("groups");
+    expect(cleanRequest({ videoMode: "everything" as never }, []).videoMode).toBe("quick");
+  });
 });
 
 describe("the worker's lines", () => {
@@ -157,7 +162,7 @@ describe("a build", () => {
       expect(path.dirname(r.file!)).toBe(r.folder);
       expect(r.folder!.startsWith(outRoot)).toBe(true);
       // Only what the tools need reaches the worker.
-      expect(JSON.parse(fs.readFileSync(path.join(r.folder!, "provenance.json"), "utf8"))).toEqual({ config: "set", secret: null });
+      expect(JSON.parse(fs.readFileSync(path.join(r.folder!, "provenance.json"), "utf8"))).toEqual({ config: "set", secret: null, videoMode: "quick" });
     } finally {
       delete process.env.HOLO_TEST_SECRET;
     }

@@ -77,6 +77,8 @@ export interface LocalBuildRequest {
   resolution: number;
   shDegree: number;
   videoFps: number;
+  /** A video: at most 1,000 frames in one model, or more frames found in groups and joined. */
+  videoMode?: "quick" | "groups";
   threads: number;
 }
 

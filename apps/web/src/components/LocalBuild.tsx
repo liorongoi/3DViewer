@@ -21,7 +21,7 @@ type Phase = { kind: "form" } | Running | { kind: "report"; report: CaptureRepor
 
 type CaptureReport = NonNullable<NonNullable<CaptureStatus["check"]>["report"]>;
 
-const STAGES = ["look", "frames", "features", "matching", "poses", "masks", "train", "done"] as const;
+const STAGES = ["look", "frames", "features", "matching", "poses", "joining", "masks", "train", "done"] as const;
 const running = (check: boolean): Running => ({ kind: "running", check, fraction: 0, stage: "look", notices: {} });
 
 /** A running build after one more line from it: a notice is added, progress replaces the step's count and time left. */
@@ -43,6 +43,7 @@ export function LocalBuild() {
   const [installing, setInstalling] = useState(false);
   const [addonError, setAddonError] = useState<string | null>(null);
   const [kind, setKind] = useState<"video" | "photos">("video");
+  const [videoMode, setVideoMode] = useState<"quick" | "groups">("quick");
   const [files, setFiles] = useState<DesktopFile[]>([]);
   const [preset, setPreset] = useState<SplatPreset>("balanced");
   const [name, setName] = useState("");
@@ -101,7 +102,7 @@ export function LocalBuild() {
     r.reason === "failed" ? t("splat.local.fail_failed", { detail: r.detail || "—" }) : t(`splat.local.fail_${r.reason}`, { needGb: r.needGb ?? 0, freeGb: r.freeGb ?? 0 });
   const go = async (check: boolean) => {
     setPhase(running(check));
-    const r = await desktop!.build!({ inputKind: kind, name: name.trim(), checkOnly: check, ...settings }, files.map((f) => f.url));
+    const r = await desktop!.build!({ inputKind: kind, name: name.trim(), checkOnly: check, ...settings, videoMode }, files.map((f) => f.url));
     if (!r.ok) setPhase(r.reason === "stopped" ? { kind: "form" } : { kind: "failed", text: failText(r) });
     else if (r.file) setPhase({ kind: "done", file: r.file, name: r.name });
     else setPhase({ kind: "report", report: r.report as CaptureReport });
@@ -267,6 +268,20 @@ export function LocalBuild() {
                     {files.length > 0 && <span className="text-[12px] text-fg2">{t("splat.make.chosen", { n: files.length, size: fmtBytes(total) })}</span>}
                   </div>
                 </div>
+
+                {kind === "video" && (
+                  <div className="grid gap-2">
+                    <h3 className="text-[14px] font-semibold">{t("splat.local.videoMode")}</h3>
+                    <div role="radiogroup" className="grid grid-cols-2 gap-2">
+                      {(["quick", "groups"] as const).map((m) => (
+                        <button key={m} type="button" role="radio" aria-checked={videoMode === m} onClick={() => setVideoMode(m)} className={cx("flex flex-col items-start gap-0.5 rounded-[12px] border p-2.5 text-start", videoMode === m ? "border-accent bg-accent-soft" : "border-line-strong hover:bg-s2")} data-testid={`local-build-mode-${m}`}>
+                          <span className="text-[13px] font-medium">{t(`splat.local.videoMode_${m}`)}</span>
+                          <span className="text-[11px] text-fg3">{t(`splat.local.videoMode_${m}Hint`)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid gap-2">
                   <h3 className="text-[14px] font-semibold">{t("splat.make.quality")}</h3>
