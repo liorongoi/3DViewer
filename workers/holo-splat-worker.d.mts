@@ -38,6 +38,9 @@ export function georeference(
 export function frameMotion(a: Uint8Array, b: Uint8Array, w: number, h: number, block?: number, search?: number): number;
 export function selectFrames(triggers: number[], n: number, blur: Map<number, number>, opts: { maxGap: number; window?: number }): number[];
 export function parseFrameScores(text: string): { blur: Map<number, number>; times: number[] };
+export function thinFrames(keep: number[], max: number): number[];
+export function colmapProgress(line: string, pictures: number): { stage: "features" | "matching" | "poses"; done: number; total: number } | null;
+export function progressText(f: number, stage: string, done?: number, total?: number, elapsedMs?: number, startDone?: number): string;
 export function loadConfig(file?: string): Record<string, unknown>;
 export function videoFrames(cfg: Record<string, unknown>, video: string, dir: string, o: { resolution: number; videoFps: number }): Promise<{ name: string; time: number }[]>;
 export function jpegSplitter(onImage: (jpg: Buffer, n: number) => void): (chunk: Buffer) => void;
