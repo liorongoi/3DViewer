@@ -36,6 +36,13 @@ export const DEFAULTS = {
    * about 1% kept 159 and 0.4% kept 251 (one per 1-8 frames), which posed as one model.
    */
   frameStep: 0.01,
+  /**
+   * At most this many frames from one video, spread evenly over the ones picked by movement. A long
+   * video (an hour, or a fast drone clip) can give tens of thousands, and finding the camera
+   * positions grows much faster than the number of pictures: 6,000 frames took days where 1,000
+   * take about an hour. Splats are not better for more than this from one walk or flight.
+   */
+  maxVideoFrames: 1000,
   /** "colmap" (the colmap program), "glomap" (colmap for features, glomap for the global mapper), or "pycolmap" (python with pycolmap). */
   sfm: "colmap",
   colmap: "colmap",
@@ -795,7 +802,51 @@ function run(argv, opts = {}) {
   });
 }
 
-const progress = (f, stage) => console.log(`progress ${f.toFixed(3)} ${stage}`);
+/**
+ * "progress <fraction> <stage>[ <done>/<total>[ eta=<seconds>]]" on stdout. The stage is the one
+ * running now. With a count, at most one line every 2 s, and the time left once the stage has run
+ * 15 s, from its pace so far.
+ */
+let clock = { stage: "", t0: 0, out: 0, d0: 0, last: 0, counted: false };
+const progress = (f, stage, done, total) => {
+  const now = Date.now();
+  if (stage !== clock.stage || (done ?? 0) < clock.last) clock = { stage, t0: now, out: 0, d0: done ?? 0, last: 0, counted: false };
+  else if (done !== undefined && done < total && clock.counted && now - clock.out < 2000) return;
+  clock.out = now;
+  clock.last = done ?? 0;
+  clock.counted = done !== undefined;
+  console.log(progressText(f, stage, done, total, now - clock.t0, clock.d0));
+};
+/** The text of a progress line (see progress). */
+export function progressText(f, stage, done, total, elapsedMs = 0, startDone = 0) {
+  let s = `progress ${Math.min(1, Math.max(0, f)).toFixed(3)} ${stage}`;
+  if (Number.isFinite(done) && total > 0) {
+    s += ` ${Math.min(done, total)}/${total}`;
+    if (done > startDone && done < total && elapsedMs >= 15_000) s += ` eta=${Math.round(((total - done) * elapsedMs) / (done - startDone) / 1000)}`;
+  }
+  return s;
+}
+/** Progress inside a stage that spans `from`..`to` of the whole run. */
+const within = (from, to, stage) => (done, total) => progress(from + (to - from) * (total > 0 ? Math.min(1, done / total) : 0), stage, done, total);
+/** "notice <key> [values]" on stdout: something HOLO tells the user while the build goes on. */
+const notice = (key, ...values) => console.log(["notice", key, ...values].join(" "));
+
+/**
+ * Where COLMAP (or pycolmap, which logs the same lines) is in a step, from one line of its log:
+ * features "Processed file [i/N]", matching "Processing image [i/N]" or "Processing block [i/N, j/M]",
+ * and the mapper "Registering image #id (n)", n pictures placed so far (out of `pictures`).
+ */
+export function colmapProgress(line, pictures) {
+  let m = /Processed file \[(\d+)\/(\d+)\]/.exec(line);
+  if (m) return { stage: "features", done: Number(m[1]), total: Number(m[2]) };
+  m = /(?:Matching|Processing) block \[(\d+)\/(\d+),\s*(\d+)\/(\d+)\]/.exec(line);
+  if (m) return { stage: "matching", done: (Number(m[1]) - 1) * Number(m[4]) + Number(m[3]), total: Number(m[2]) * Number(m[4]) };
+  m = /(?:Matching|Processing) image \[(\d+)\/(\d+)\]/.exec(line);
+  if (m) return { stage: "matching", done: Number(m[1]), total: Number(m[2]) };
+  m = /Registering image #\d+ \((?:num_reg_(?:images|frames)\s*=\s*)?(\d+)\)/.exec(line);
+  if (m && pictures > 0) return { stage: "poses", done: Math.min(pictures, Number(m[1])), total: pictures };
+  return null;
+}
 const listFiles = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? listFiles(path.join(d, e.name)) : [path.join(d, e.name)]));
 const VIDEO = /\.(mp4|mov|m4v|lrv|ts|mts|avi|mkv|webm)$/i;
 const PHOTO = /\.(jpe?g|png|tiff?|webp)$/i;
@@ -805,7 +856,9 @@ const PHOTO = /\.(jpe?g|png|tiff?|webp)$/i;
  * 1 m/s and a car at 40 km/h need very different rates. Every frame is looked at small; a frame is
  * kept once the image has moved `frameStep` of its width since the last kept one (or after
  * 1/videoFps seconds at most), and of the frames around that point the sharpest is kept, by
- * ffmpeg's blurdetect (lower is sharper). Then only the kept frames are written, at full size.
+ * ffmpeg's blurdetect (lower is sharper). A long video gives at most `maxVideoFrames` of them,
+ * spread evenly (thinFrames). Then only the kept frames are written, at full size. `o.onProgress`
+ * (done, total), when given, hears how far the look through the video is.
  */
 export async function videoFrames(cfg, video, dir, o) {
   // Decoding on the graphics card ("videoDecode": an ffmpeg -hwaccel such as cuda) when the
@@ -841,6 +894,8 @@ async function framesOf(cfg, video, dir, o, hw) {
   const triggers = [];
   let ref = null;
   let count = 0;
+  const info = o.onProgress ? mediaInfo(cfg, path.resolve(video)) : null;
+  const expected = info && info.duration > 0 && info.fps > 0 ? Math.round(info.duration * info.fps) : 0;
   await new Promise((resolve, reject) => {
     const child = spawn(cfg.ffmpeg, ["-hide_banner", "-loglevel", "error", ...hwIn, "-i", path.resolve(video), "-an", "-vf", `scale=640:-2,blurdetect,metadata=mode=print:key=lavfi.blurdetect.blur:file=blur.txt,scale=${W}:${H},format=gray`, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"], { cwd: work, stdio: ["ignore", "pipe", "pipe"] });
     const stop = () => child.kill("SIGTERM");
@@ -857,6 +912,8 @@ async function framesOf(cfg, video, dir, o, hw) {
           ref = f;
         }
         count++;
+        // Two passes through the video: this one is the first half of the step.
+        if (expected && count % 30 === 0) o.onProgress(Math.min(count, expected - 1), 2 * expected);
       }
     });
     child.stderr.on("data", (c) => (err = (err + c).slice(-2000)));
@@ -868,7 +925,12 @@ async function framesOf(cfg, video, dir, o, hw) {
   });
   const { blur, times } = parseFrameScores(existsSync(scores) ? readFileSync(scores, "utf8") : "");
   const fps = times.length > 1 ? (times.length - 1) / (times[times.length - 1] - times[0] || 1) : 30;
-  const keep = selectFrames(triggers, count, blur, { maxGap: Math.max(1, Math.round(fps / Math.max(0.5, o.videoFps))) });
+  const picked = selectFrames(triggers, count, blur, { maxGap: Math.max(1, Math.round(fps / Math.max(0.5, o.videoFps))) });
+  const keep = thinFrames(picked, cfg.maxVideoFrames ?? DEFAULTS.maxVideoFrames);
+  if (keep.length < picked.length) {
+    say(`frames: the video gave ${picked.length} frames by movement; keeping ${keep.length}, spread evenly`);
+    notice("frames-capped", keep.length, picked.length);
+  }
   // Pass 2: every frame as JPEG on a pipe at the training size, keeping only the picked ones. A
   // select expression naming hundreds of frames breaks ffmpeg's expression parser, so none is used.
   const scale = `scale='if(gt(iw,ih),min(${o.resolution},iw),-2)':'if(gt(iw,ih),-2,min(${o.resolution},ih))'`;
@@ -879,6 +941,7 @@ async function framesOf(cfg, video, dir, o, hw) {
     const stop = () => child.kill("SIGTERM");
     process.once("SIGTERM", stop);
     const split = jpegSplitter((jpg, n) => {
+      if (expected && n % 30 === 0) o.onProgress(Math.min(expected + n, 2 * expected - 1), 2 * expected);
       if (!wanted.has(n)) return;
       const name = `frame_${String(n).padStart(6, "0")}.jpg`;
       writeFileSync(path.join(dir, name), jpg);
@@ -1010,6 +1073,17 @@ export function selectFrames(triggers, n, blur, { maxGap, window = 2 }) {
   return keep;
 }
 
+/**
+ * At most `max` of the picked frames, spread evenly over them (so where the camera moved fast, more
+ * are still kept), always with the first and the last.
+ */
+export function thinFrames(keep, max) {
+  if (!(max >= 2) || keep.length <= max) return keep;
+  const out = [];
+  for (let i = 0; i < max; i++) out.push(keep[Math.round((i * (keep.length - 1)) / (max - 1))]);
+  return out;
+}
+
 /** blurdetect scores and times by frame number, from ffmpeg's metadata print ("frame:N ... pts_time:T" then "lavfi.blurdetect.blur=X"). */
 export function parseFrameScores(text) {
   const blur = new Map();
@@ -1060,8 +1134,19 @@ export async function sfm(cfg, images, work, o, video) {
   const undist = path.join(work, "data");
   mkdirSync(sparse, { recursive: true });
   const count = readdirSync(images).length;
+  // How far each step is, from COLMAP's own log lines; the stage named is the one running.
+  const RANGE = { features: [0.05, 0.12], matching: [0.12, 0.2], poses: [0.2, 0.28] };
+  const follow = (line) => {
+    const p = colmapProgress(line, count);
+    if (p) within(...RANGE[p.stage], p.stage)(p.done, p.total);
+  };
   if (cfg.sfm === "pycolmap") {
-    await run([cfg.python, path.join(HERE, "sfm_pycolmap.py"), "--images", images, "--work", work, "--matcher", video ? "sequential" : count <= cfg.exhaustiveUpTo ? "exhaustive" : "vocabtree", "--vocab-tree", cfg.vocabTree || "", "--threads", String(o.threads)], { inputErrors: true, onLine: (l) => /progress/.test(l) && console.log(l) });
+    // pycolmap has no CUDA in the add-on: features and matching run on the processor.
+    notice("sfm-cpu", "no-colmap");
+    await run([cfg.python, path.join(HERE, "sfm_pycolmap.py"), "--images", images, "--work", work, "--matcher", video ? "sequential" : count <= cfg.exhaustiveUpTo ? "exhaustive" : "vocabtree", "--vocab-tree", cfg.vocabTree || "", "--threads", String(o.threads)], {
+      inputErrors: true,
+      onLine: (l) => (/^progress /.test(l) ? console.log(l) : follow(l)),
+    });
   } else {
     const flags = colmapFlags(cfg);
     // Features and matching on the graphics card when the settings say so. If the card cannot
@@ -1070,12 +1155,13 @@ export async function sfm(cfg, images, work, o, video) {
     const match = async (gpu) => {
       rmSync(db, { force: true });
       const g = gpu ? "1" : "0";
-      await run([cfg.colmap, "feature_extractor", "--database_path", db, "--image_path", images, "--ImageReader.camera_model", "OPENCV", "--ImageReader.single_camera", video ? "1" : "0", `--${flags.extract}.use_gpu`, g, `--${flags.extract}.num_threads`, String(o.threads)]);
-      progress(0.12, "features");
+      progress(0.05, "features");
+      await run([cfg.colmap, "feature_extractor", "--database_path", db, "--image_path", images, "--ImageReader.camera_model", "OPENCV", "--ImageReader.single_camera", video ? "1" : "0", `--${flags.extract}.use_gpu`, g, `--${flags.extract}.num_threads`, String(o.threads)], { onLine: follow });
+      progress(0.12, "matching");
       const m = [`--${flags.match}.use_gpu`, g];
-      if (video) await run([cfg.colmap, "sequential_matcher", "--database_path", db, ...m, "--SequentialMatching.overlap", "15", "--SequentialMatching.loop_detection", cfg.vocabTree ? "1" : "0", ...(cfg.vocabTree ? ["--SequentialMatching.vocab_tree_path", cfg.vocabTree] : [])]);
-      else if (count <= cfg.exhaustiveUpTo || !cfg.vocabTree) await run([cfg.colmap, "exhaustive_matcher", "--database_path", db, ...m]);
-      else await run([cfg.colmap, "vocab_tree_matcher", "--database_path", db, ...m, "--VocabTreeMatching.vocab_tree_path", cfg.vocabTree]);
+      if (video) await run([cfg.colmap, "sequential_matcher", "--database_path", db, ...m, "--SequentialMatching.overlap", "15", "--SequentialMatching.loop_detection", cfg.vocabTree ? "1" : "0", ...(cfg.vocabTree ? ["--SequentialMatching.vocab_tree_path", cfg.vocabTree] : [])], { onLine: follow });
+      else if (count <= cfg.exhaustiveUpTo || !cfg.vocabTree) await run([cfg.colmap, "exhaustive_matcher", "--database_path", db, ...m], { onLine: follow });
+      else await run([cfg.colmap, "vocab_tree_matcher", "--database_path", db, ...m, "--VocabTreeMatching.vocab_tree_path", cfg.vocabTree], { onLine: follow });
     };
     let gpu = !!cfg.sfmGpu;
     if (gpu) {
@@ -1085,14 +1171,15 @@ export async function sfm(cfg, images, work, o, video) {
       } catch (e) {
         orStop(e);
         say(`sfm: the graphics card could not find or match features (${e instanceof Error ? e.message.slice(0, 200) : e}); doing it on the processor`);
+        notice("sfm-cpu", "gpu-failed");
         gpu = false;
       }
-    }
+    } else notice("sfm-cpu", "no-gpu");
     if (!gpu) await match(false);
-    progress(0.2, "matching");
+    progress(0.2, "poses");
     if (cfg.sfm === "glomap") await run([cfg.glomap, "mapper", "--database_path", db, "--image_path", images, "--output_path", sparse]);
     else {
-      const mapper = (baGpu) => run([cfg.colmap, "mapper", "--database_path", db, "--image_path", images, "--output_path", sparse, "--Mapper.num_threads", String(o.threads), ...(baGpu ? ["--Mapper.ba_use_gpu", "1"] : [])]);
+      const mapper = (baGpu) => run([cfg.colmap, "mapper", "--database_path", db, "--image_path", images, "--output_path", sparse, "--Mapper.num_threads", String(o.threads), ...(baGpu ? ["--Mapper.ba_use_gpu", "1"] : [])], { onLine: follow });
       // Bundle adjustment on the card where COLMAP's Ceres has CUDA (COLMAP itself falls back to
       // the processor when it has not); a mapper that fails that way runs again without it.
       if (gpu && flags.baGpu) {
@@ -1568,7 +1655,7 @@ async function main() {
   if (o.inputKind === "satellite") return satellite(cfg, m, o, work);
   if (o.inputKind === "video") {
     if (videos.length !== 1) throw new InputError(videos.length ? "Send one video per capture." : "The capture has no video.");
-    const list = await videoFrames(cfg, videos[0], images, o);
+    const list = await videoFrames(cfg, videos[0], images, { ...o, onProgress: within(0.01, 0.05, "frames") });
     frames = list.length;
     say(`frames: kept ${frames} from the video by movement`);
     if (frames < 8) throw new InputError(`Only ${frames} different frames came out of the video: it is too short or the camera hardly moved.`);

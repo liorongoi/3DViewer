@@ -20,6 +20,13 @@ def main() -> int:
     ap.add_argument("--vocab-tree", default="")
     ap.add_argument("--threads", type=int, default=4)
     a = ap.parse_args()
+    # COLMAP's own log lines ("Processed file [i/N]", "Registering image #id (n)") go to stderr,
+    # where the worker reads how far each step is.
+    try:
+        pycolmap.logging.logtostderr = True
+        pycolmap.logging.minloglevel = 0
+    except AttributeError:
+        pass
     db = os.path.join(a.work, "colmap.db")
     sparse = os.path.join(a.work, "sparse")
     os.makedirs(sparse, exist_ok=True)
@@ -29,7 +36,8 @@ def main() -> int:
     extraction = pycolmap.FeatureExtractionOptions()
     extraction.num_threads = a.threads
     pycolmap.extract_features(db, a.images, camera_mode=pycolmap.CameraMode.SINGLE if a.matcher == "sequential" else pycolmap.CameraMode.AUTO, reader_options=reader, extraction_options=extraction)
-    print("progress 0.12 features", flush=True)
+    # Each progress line names the step that starts now (HOLO shows it while it runs).
+    print("progress 0.12 matching", flush=True)
     if a.matcher == "sequential":
         pairing = pycolmap.SequentialPairingOptions()
         pairing.overlap = 15
@@ -40,7 +48,7 @@ def main() -> int:
         pycolmap.match_vocabtree(db, pairing_options=pairing)
     else:
         pycolmap.match_exhaustive(db)
-    print("progress 0.2 matching", flush=True)
+    print("progress 0.2 poses", flush=True)
     opts = pycolmap.IncrementalPipelineOptions()
     opts.num_threads = a.threads
     models = pycolmap.incremental_mapping(db, a.images, sparse, options=opts)

@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applySim,
   blockShifts,
@@ -27,6 +27,9 @@ import {
   jpegSplitter,
   levelTransform,
   selectFrames,
+  thinFrames,
+  colmapProgress,
+  progressText,
   videoFrames,
   sfm,
   colmapFlags,
@@ -409,6 +412,37 @@ describe("video frames", () => {
     expect(selectFrames([0], 46, new Map(), { maxGap: 15 })).toEqual([0, 15, 30, 45]);
   });
 
+  it("keeps at most the frames asked for from a long video, spread evenly, first and last included", () => {
+    const picked = Array.from({ length: 23456 }, (_, i) => i * 3);
+    const kept = thinFrames(picked, 1000);
+    expect(kept).toHaveLength(1000);
+    expect(kept[0]).toBe(0);
+    expect(kept[999]).toBe(picked[23455]);
+    expect(kept.every((v, i) => i === 0 || v > kept[i - 1]!)).toBe(true);
+    // Evenly: no gap is more than one step longer than another.
+    const gaps = kept.slice(1).map((v, i) => v - kept[i]!);
+    expect(Math.max(...gaps) - Math.min(...gaps)).toBeLessThanOrEqual(3);
+    expect(thinFrames([1, 2, 3], 1000)).toEqual([1, 2, 3]);
+  });
+
+  it("reads how far COLMAP is from its log, in the words COLMAP 3.13 uses", () => {
+    expect(colmapProgress("I20261130 08:48:18.343557 139981230171840 feature_extraction.cc:260] Processed file [6/40]", 40)).toEqual({ stage: "features", done: 6, total: 40 });
+    expect(colmapProgress("I20261130 08:48:30.263161 139981374867136 pairing.cc:470] Processing image [5/40]", 40)).toEqual({ stage: "matching", done: 5, total: 40 });
+    expect(colmapProgress("Processing block [2/3, 1/3]", 40)).toEqual({ stage: "matching", done: 4, total: 9 });
+    expect(colmapProgress("I20261130 incremental_pipeline.cc:439] Registering image #3 (num_reg_frames=12)", 40)).toEqual({ stage: "poses", done: 12, total: 40 });
+    // Older COLMAP: "Registering image #142 (20)".
+    expect(colmapProgress("Registering image #142 (20)", 40)).toEqual({ stage: "poses", done: 20, total: 40 });
+    expect(colmapProgress("Registering initial image pair #3 and #1", 40)).toBeNull();
+  });
+
+  it("gives the time left in a step from its pace, once it has run a while", () => {
+    expect(progressText(0.15, "matching", 100, 800, 60_000)).toBe("progress 0.150 matching 100/800 eta=420");
+    expect(progressText(0.15, "matching", 100, 800, 5_000)).toBe("progress 0.150 matching 100/800");
+    expect(progressText(0.05, "features")).toBe("progress 0.050 features");
+    // Counted from where the step was when the clock started.
+    expect(progressText(0.2, "poses", 300, 1000, 100_000, 100)).toBe("progress 0.200 poses 300/1000 eta=350");
+  });
+
   it.skipIf(spawnSync("ffmpeg", ["-version"]).status !== 0)("takes frames from a real video densely while it pans", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "vf-"));
     const video = path.join(dir, "pan.mp4");
@@ -765,7 +799,7 @@ if (gpu && a[0] === "mapper" && ${!!o.baGpuFails}) { console.error("cuda solver 
 const images = () => { const b = Buffer.alloc(8 + 64 + 6 + 8); b.writeBigUInt64LE(1n, 0); b.writeUInt32LE(1, 8); b.writeDoubleLE(1, 12); b.writeUInt32LE(1, 68); b.write("a.jpg", 72); return b; };
 if (a[0] === "mapper") { const d = p.join(get("--output_path"), "0"); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(p.join(d, "images.bin"), images()); }
 if (a[0] === "image_undistorter") { const d = p.join(get("--output_path"), "sparse"); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(p.join(d, "images.bin"), images()); }
-if (a[0] === "feature_extractor") fs.writeFileSync(get("--database_path"), "db");
+if (a[0] === "feature_extractor") { console.error("I1130 feature_extraction.cc:260] Processed file [1/2]"); fs.writeFileSync(get("--database_path"), "db"); }
 `,
     );
     chmodSync(exe, 0o755);
@@ -808,6 +842,24 @@ if (a[0] === "feature_extractor") fs.writeFileSync(get("--database_path"), "db")
       expect(c[2]).toEqual(expect.arrayContaining(["--FeatureMatching.use_gpu", "0"]));
       expect(c[3]).not.toContain("--Mapper.ba_use_gpu");
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("names the step that is running, and says when the card was not used", async () => {
+    const dir = await setUp();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const colmap = fakeColmap(dir, { names: "new", gpuFails: true });
+      await sfm({ ...DEFAULTS, sfm: "colmap", colmap, sfmGpu: true }, path.join(dir, "images"), path.join(dir, "work"), { threads: 2 }, true);
+      const lines = log.mock.calls.map((c) => String(c[0]));
+      const stages = lines.filter((l) => l.startsWith("progress ")).map((l) => l.split(" ")[2]);
+      // Each step is named while it runs: matching is not shown while the camera positions are solved.
+      expect([...new Set(stages)]).toEqual(["features", "matching", "poses"]);
+      expect(lines).toContain("notice sfm-cpu gpu-failed");
+      expect(lines.some((l) => /^progress 0\.\d+ features 1\/2$/.test(l))).toBe(true);
+    } finally {
+      log.mockRestore();
       await rm(dir, { recursive: true, force: true });
     }
   });

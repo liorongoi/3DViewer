@@ -1,6 +1,16 @@
 import electron = require("electron");
 const { contextBridge, ipcRenderer, webUtils } = electron;
 
+/** What a running build says (local-build.ts, Progress). */
+interface BuildProgress {
+  fraction: number;
+  stage: string;
+  done?: number;
+  total?: number;
+  eta?: number;
+  notice?: { key: string; detail: string; values: number[] };
+}
+
 /** A file the page can read through viewer-file://, with its path inside what was opened. */
 interface ListedFile {
   path: string;
@@ -59,8 +69,8 @@ contextBridge.exposeInMainWorld("viewerDesktop", {
   /** Moves that build folder to the Recycle Bin (Trash on a Mac). False when it could not. */
   trashBuild: (urls: string[]): Promise<boolean> => ipcRenderer.invoke("viewer:trashBuild", urls),
   /** Progress of the running build; returns a function that stops listening. */
-  onBuildProgress: (cb: (p: { fraction: number; stage: string }) => void): (() => void) => {
-    const h = (_e: unknown, p: { fraction: number; stage: string }) => cb(p);
+  onBuildProgress: (cb: (p: BuildProgress) => void): (() => void) => {
+    const h = (_e: unknown, p: BuildProgress) => cb(p);
     ipcRenderer.on("viewer:buildProgress", h);
     return () => {
       ipcRenderer.removeListener("viewer:buildProgress", h);
