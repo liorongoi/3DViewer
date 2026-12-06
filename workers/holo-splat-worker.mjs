@@ -45,9 +45,9 @@ export const DEFAULTS = {
   maxVideoFrames: 1000,
   /**
    * "--video-mode groups": more of a long video (up to this many frames), its camera positions
-   * found a group of `groupSize` frames at a time, each added to the model so far with what is
-   * already solved held fixed (sfm_pycolmap.py --group-size). Slower, for a long walk or flight
-   * over a large area, where 1,000 frames would be too far apart.
+   * found a group of `groupSize` frames at a time, each starting from the last frames of the one
+   * before, held fixed, so every group costs about the same (sfm_pycolmap.py --group-size).
+   * Slower, for a long walk or flight over a large area, where 1,000 frames would be too far apart.
    */
   maxVideoFramesGroups: 5000,
   groupSize: 500,
@@ -1144,9 +1144,15 @@ export async function sfm(cfg, images, work, o, video) {
   const count = readdirSync(images).length;
   // How far each step is, from COLMAP's own log lines; the stage named is the one running.
   const RANGE = { features: [0.05, 0.12], matching: [0.12, 0.2], poses: [0.2, 0.28] };
+  // In groups (sfm_pycolmap.py --group-size), "holo-group k K placed anchors" starts each group: its
+  // mapper counts the fixed frames it starts from too, and not the frames placed before them.
+  let group = { placed: 0, anchors: 0 };
   const follow = (line) => {
     if (/^progress /.test(line)) return console.log(line);
-    const p = colmapProgress(line, count);
+    const g = /^holo-group \d+ \d+ (\d+) (\d+)/.exec(line);
+    if (g) group = { placed: Number(g[1]), anchors: Number(g[2]) };
+    let p = colmapProgress(line, count);
+    if (p?.stage === "poses" && (group.placed || group.anchors)) p = { ...p, done: Math.min(count, group.placed + Math.max(0, p.done - group.anchors)) };
     if (p) within(...RANGE[p.stage], p.stage)(p.done, p.total);
   };
   const groups = video && o.videoMode === "groups";
